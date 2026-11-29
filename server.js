@@ -1,0 +1,143 @@
+/**
+ * Receives GET /gmusic?url=<youtube music url> (with an X-API-Key header) and
+ * downloads it as mp3 with yt-dlp. No npm dependencies.
+ *
+ * Config via environment variables, or a .env file next to this script
+ * (Node >= 20.12):
+ *   YTM_SECRET      REQUIRED. Shared secret, must match the extension's SECRET.
+ *   YTM_OUTPUT_DIR  where mp3 files are stored (default: ~/music-downloads,
+ *                   i.e. outside the git repo)
+ *   YTM_HOST        bind address (default: 127.0.0.1, put nginx/caddy in front)
+ *   YTM_PORT        port (default: 8080 - pick a free one if you run other servers)
+ *   YTM_YTDLP       yt-dlp executable (default: yt-dlp)
+ */
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+const { spawn } = require("node:child_process");
+
+// Load .env from the script's folder if there is one (never committed to git).
+try {
+  process.loadEnvFile(path.join(__dirname, ".env"));
+} catch {
+  /* no .env file: rely on real environment variables */
+}
+
+const expandHome = (p) =>
+  p.startsWith("~") ? path.join(os.homedir(), p.slice(1)) : p;
+
+const OUTPUT_DIR = path.resolve(
+  expandHome(process.env.YTM_OUTPUT_DIR || "~/music-downloads")
+);
+const HOST = process.env.YTM_HOST || "127.0.0.1";
+const PORT = parseInt(process.env.YTM_PORT || "8080", 10);
+const YTDLP = process.env.YTM_YTDLP || "yt-dlp";
+const SECRET = process.env.YTM_SECRET || "";
+
+if (!SECRET) {
+  console.error("YTM_SECRET is not set (put it in .env or the environment). Exiting.");
+  process.exit(1);
+}
+
+// Constant-time comparison, so the key can't be guessed by timing.
+const sha = (v) => crypto.createHash("sha256").update(v).digest();
+const keyOk = (given) => crypto.timingSafeEqual(sha(given), sha(SECRET));
+
+const ALLOWED_HOSTS = new Set([
+  "music.youtube.com",
+  "www.youtube.com",
+  "youtube.com",
+  "youtu.be",
+]);
+const MAX_QUEUE = 100;
+
+const queue = [];
+let running = false;
+
+function validUrl(raw) {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" && ALLOWED_HOSTS.has(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function download(url) {
+  return new Promise((resolve) => {
+    // Same options as the old Windows .bat file.
+    // An argument array (no shell) means the URL can never be run as a command.
+    const args = [
+      "-x",
+      "--audio-format", "mp3",
+      "--audio-quality", "0",
+      "--embed-metadata",
+      "--embed-thumbnail",
+      "--no-playlist",
+      "-P", OUTPUT_DIR,
+      "-o", "%(title)s.%(ext)s",
+      url,
+    ];
+    console.log(`[download] start: ${url}`);
+    const child = spawn(YTDLP, args, { stdio: "inherit" });
+    child.on("error", (err) => {
+      console.error(`[download] could not start ${YTDLP}: ${err.message}`);
+      resolve();
+    });
+    child.on("close", (code) => {
+      console.log(`[download] done (exit ${code}): ${url}`);
+      resolve();
+    });
+  });
+}
+
+// One download at a time, in the order received.
+async function processQueue() {
+  if (running) return;
+  running = true;
+  while (queue.length) {
+    await download(queue.shift());
+  }
+  running = false;
+}
+
+function reply(res, status, body) {
+  const data = JSON.stringify(body);
+  res.writeHead(status, {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(data),
+  });
+  res.end(data);
+}
+
+const server = http.createServer((req, res) => {
+  console.log(`[http] ${req.method} ${req.url}`);
+  const parsed = new URL(req.url, "http://localhost");
+
+  if (req.method !== "GET" || parsed.pathname.replace(/\/+$/, "") !== "/gmusic") {
+    return reply(res, 404, { error: "not found" });
+  }
+
+  if (!keyOk(String(req.headers["x-api-key"] || ""))) {
+    return reply(res, 401, { error: "unauthorized" });
+  }
+
+  const url = parsed.searchParams.get("url") || "";
+  if (!validUrl(url)) {
+    return reply(res, 400, { error: "missing or invalid YouTube url" });
+  }
+  if (queue.length >= MAX_QUEUE) {
+    return reply(res, 503, { error: "queue full, try again later" });
+  }
+
+  queue.push(url);
+  processQueue();
+  reply(res, 202, { status: "queued", url });
+});
+
+fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+server.listen(PORT, HOST, () => {
+  console.log(`Listening on ${HOST}:${PORT}, saving to ${OUTPUT_DIR}`);
+});

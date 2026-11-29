@@ -1,0 +1,14 @@
+{
+  "name": "ytm-sender-server",
+  "version": "1.0.0",
+  "description": "Receives a YouTube Music URL and downloads it as mp3 with yt-dlp",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20.12"
+  },
+  "license": "MIT",
+  "private": true
+}
