@@ -10,6 +10,12 @@
  *   YTM_HOST        bind address (default: 127.0.0.1, put nginx/caddy in front)
  *   YTM_PORT        port (default: 8080 - pick a free one if you run other servers)
  *   YTM_YTDLP       yt-dlp executable (default: yt-dlp)
+ *   YTM_COOKIES     optional path to a cookies.txt (Netscape format) exported from a
+ *                   logged-in YouTube session; needed when YouTube shows
+ *                   "Sign in to confirm you're not a bot". Keep it OUTSIDE the repo
+ *                   and writable (yt-dlp refreshes it).
+ *   YTM_JS_RUNTIME  optional JS runtime for yt-dlp, e.g. "node" or "node:/usr/bin/node"
+ *                   (only needed if Deno is not installed)
  */
 const http = require("node:http");
 const os = require("node:os");
@@ -35,6 +41,8 @@ const HOST = process.env.YTM_HOST || "127.0.0.1";
 const PORT = parseInt(process.env.YTM_PORT || "8080", 10);
 const YTDLP = process.env.YTM_YTDLP || "yt-dlp";
 const SECRET = process.env.YTM_SECRET || "";
+const COOKIES = process.env.YTM_COOKIES ? expandHome(process.env.YTM_COOKIES) : "";
+const JS_RUNTIME = process.env.YTM_JS_RUNTIME || "";
 
 if (!SECRET) {
   console.error("YTM_SECRET is not set (put it in .env or the environment). Exiting.");
@@ -76,6 +84,8 @@ function download(url) {
       "--embed-metadata",
       "--embed-thumbnail",
       "--no-playlist",
+      ...(COOKIES ? ["--cookies", COOKIES] : []),
+      ...(JS_RUNTIME ? ["--js-runtimes", JS_RUNTIME] : []),
       "-P", OUTPUT_DIR,
       "-o", "%(title)s.%(ext)s",
       url,
@@ -140,4 +150,17 @@ const server = http.createServer((req, res) => {
 fs.mkdirSync(OUTPUT_DIR, { recursive: true });
 server.listen(PORT, HOST, () => {
   console.log(`Listening on ${HOST}:${PORT}, saving to ${OUTPUT_DIR}`);
+  console.log(`yt-dlp: ${YTDLP} | js runtime: ${JS_RUNTIME || "(default: deno)"}`);
+  if (!COOKIES) {
+    console.log("cookies: NOT configured (YTM_COOKIES unset)");
+  } else if (!fs.existsSync(COOKIES)) {
+    console.log(`cookies: file NOT FOUND at ${COOKIES}`);
+  } else {
+    try {
+      fs.accessSync(COOKIES, fs.constants.R_OK | fs.constants.W_OK);
+      console.log(`cookies: ${COOKIES} (readable and writable)`);
+    } catch {
+      console.log(`cookies: ${COOKIES} exists but is NOT readable/writable by this user`);
+    }
+  }
 });
