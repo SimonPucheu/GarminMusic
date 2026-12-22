@@ -1,5 +1,5 @@
 /**
- * Receives GET /gmusic?url=<youtube music url> (with an X-API-Key header) and
+ * Receives GET /gmusic/upload?url=<youtube music url> (with an X-API-Key header) and
  * downloads it as mp3 with yt-dlp. No npm dependencies.
  *
  * Config via environment variables, or a .env file next to this script
@@ -122,16 +122,111 @@ function reply(res, status, body) {
   res.end(data);
 }
 
+function getLibraryTracks() {
+  return fs
+    .readdirSync(OUTPUT_DIR, { withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isFile() && path.extname(entry.name).toLowerCase() === ".mp3"
+    )
+    .map((entry) => {
+      const filePath = path.join(OUTPUT_DIR, entry.name);
+      const stat = fs.statSync(filePath);
+      const id = sha(`${entry.name}\0${stat.size}\0${stat.mtimeMs}`).toString("hex");
+      return {
+        id,
+        name: path.basename(entry.name, path.extname(entry.name)),
+        filename: entry.name,
+        size: stat.size,
+        modifiedAt: stat.mtime.toISOString(),
+        downloadUrl: `/gmusic/tracks/${id}`,
+      };
+    })
+    .sort((a, b) => a.filename.localeCompare(b.filename));
+}
+
+function findLibraryTrack(id) {
+  return getLibraryTracks().find((track) => track.id === id);
+}
+
 const server = http.createServer((req, res) => {
   console.log(`[http] ${req.method} ${req.url}`);
   const parsed = new URL(req.url, "http://localhost");
+  const pathname = parsed.pathname.replace(/\/+$/, "") || "/";
+  const trackMatch = pathname.match(/^\/gmusic\/tracks\/([a-f0-9]{64})$/);
+  const isLibraryRequest = pathname === "/gmusic/tracks" || trackMatch;
 
-  if (req.method !== "GET" || parsed.pathname.replace(/\/+$/, "") !== "/gmusic") {
+  if (req.method === "GET" && pathname === "/gmusic") {
+    res.writeHead(307, {
+      Location: `/gmusic/upload${parsed.search}`,
+      "Cache-Control": "no-store",
+    });
+    return res.end();
+  }
+
+  if (
+    req.method !== "GET" ||
+    (pathname !== "/gmusic/upload" && !isLibraryRequest)
+  ) {
     return reply(res, 404, { error: "not found" });
   }
 
   if (!keyOk(String(req.headers["x-api-key"] || ""))) {
     return reply(res, 401, { error: "unauthorized" });
+  }
+
+  if (pathname === "/gmusic/tracks") {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      return reply(res, 200, { tracks: getLibraryTracks() });
+    } catch (err) {
+      console.error(`[library] could not list music: ${err.message}`);
+      return reply(res, 500, { error: "could not list music" });
+    }
+  }
+
+  if (trackMatch) {
+    let track;
+    try {
+      track = findLibraryTrack(trackMatch[1]);
+    } catch (err) {
+      console.error(`[library] could not find track: ${err.message}`);
+      return reply(res, 500, { error: "could not find track" });
+    }
+    if (!track) {
+      return reply(res, 404, { error: "track not found" });
+    }
+
+    const filePath = path.join(OUTPUT_DIR, track.filename);
+    const stream = fs.createReadStream(filePath);
+    stream.on("error", (err) => {
+      console.error(`[library] could not read ${track.filename}: ${err.message}`);
+      if (!res.headersSent) {
+        reply(res, err.code === "ENOENT" ? 404 : 500, {
+          error: err.code === "ENOENT" ? "track not found" : "could not read track",
+        });
+      } else {
+        res.destroy();
+      }
+    });
+    stream.on("open", () => {
+      const safeFilename = track.filename
+        .replace(/[^\x20-\x7E]/g, "_")
+        .replace(/["\\]/g, "_");
+      const encodedFilename = encodeURIComponent(track.filename).replace(
+        /[!'()*]/g,
+        (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`
+      );
+      res.writeHead(200, {
+        "Content-Type": "audio/mpeg",
+        "Content-Length": track.size,
+        "Content-Disposition":
+          `attachment; filename="${safeFilename}"; filename*=UTF-8''${encodedFilename}`,
+        ETag: `"${track.id}"`,
+      });
+      stream.pipe(res);
+    });
+    return;
   }
 
   const url = parsed.searchParams.get("url") || "";
